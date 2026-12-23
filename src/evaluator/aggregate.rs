@@ -31,14 +31,19 @@ impl AggregateSummary {
     /// Scan a set of values and fold them into a summary. Shared by grouped
     /// aggregates and window aggregates so their `COUNT`/`SUM`/`AVG` semantics
     /// (distinct tracking, NaN handling, integer overflow) never diverge.
-    pub(crate) fn from_values<'a>(values: impl IntoIterator<Item = &'a Value>) -> Self {
+    pub(crate) fn from_values<'a>(
+        values: impl IntoIterator<Item = &'a Value>,
+        track_distinct: bool,
+    ) -> Self {
         let mut summary = Self::default();
         for value in values {
             if value.is_null() {
                 continue;
             }
             summary.count += 1;
-            let is_new_distinct = summary.distinct.insert(group_key(value));
+            // Building the distinct set requires cloning every text key, so it
+            // is only done when a DISTINCT aggregate actually consumes it.
+            let is_new_distinct = track_distinct && summary.distinct.insert(group_key(value));
             let is_nan = matches!(value, Value::Float(number) if number.is_nan());
             if let Value::Float(_) = value
                 && !is_nan
@@ -57,7 +62,7 @@ impl AggregateSummary {
                         }
                     });
                 }
-                if is_new_distinct {
+                if track_distinct && is_new_distinct {
                     summary.distinct_numeric_count += 1;
                     if let Value::Float(_) = value {
                         summary.distinct_is_float = true;
@@ -79,7 +84,9 @@ impl AggregateSummary {
                 summary.non_numeric = Some(value.clone());
             }
         }
-        summary.distinct_count = summary.distinct.len() as i64;
+        if track_distinct {
+            summary.distinct_count = summary.distinct.len() as i64;
+        }
         summary
     }
 }
@@ -89,7 +96,10 @@ impl AggregateSummary {
 #[derive(Debug, Default)]
 pub(crate) struct GroupState {
     pub(crate) argument_values: HashMap<ExprId, Arc<[Value]>>,
-    pub(crate) summaries: HashMap<ExprId, AggregateSummary>,
+    /// Summaries keyed by expression and whether DISTINCT tracking was
+    /// requested, shared behind `Arc` so repeated aggregate calls in the same
+    /// group do not clone the distinct set.
+    pub(crate) summaries: HashMap<(ExprId, bool), Arc<AggregateSummary>>,
 }
 
 #[cfg(test)]
@@ -97,7 +107,7 @@ mod tests {
     use super::*;
 
     fn summarize(values: Vec<Value>) -> AggregateSummary {
-        AggregateSummary::from_values(values.iter())
+        AggregateSummary::from_values(values.iter(), true)
     }
 
     #[test]

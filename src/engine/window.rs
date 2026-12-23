@@ -404,7 +404,7 @@ fn evaluate_aggregate(
 fn aggregate_values(name: &str, values: &[Value], distinct: bool) -> Result<Value, Error> {
     // Reuse the shared summary so window aggregates keep identical COUNT/SUM/
     // AVG semantics (distinct, NaN, integer overflow) to grouped aggregates.
-    let summary = AggregateSummary::from_values(values.iter());
+    let summary = AggregateSummary::from_values(values.iter(), distinct);
     let effective_numeric = if distinct {
         summary.distinct_numeric_count
     } else {

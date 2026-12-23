@@ -143,17 +143,22 @@ pub(crate) fn filter_relation<'a>(
 ) -> Result<Relation<'a>, Error> {
     let lookup = build_lookup(&relation.schema)?;
     let rows = relation.rows.into_owned();
-    let mut kept = Vec::with_capacity(rows.len());
+    // Mark rows first, then move the survivors out: cloning every kept row
+    // would duplicate all cell values.
+    let mut keep = Vec::with_capacity(rows.len());
     for row in &rows {
         let ctx = EvalContext::new(&lookup, &rows, &[], now, runtime);
-        if predicates.iter().all(|predicate| {
+        keep.push(predicates.iter().all(|predicate| {
             eval_expr(&ctx, predicate, row)
                 .map(|value| value.truthy())
                 .unwrap_or(false)
-        }) {
-            kept.push(row.clone());
-        }
+        }));
     }
+    let kept = rows
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(row, keep)| keep.then_some(row))
+        .collect();
     Ok(Relation {
         schema: relation.schema,
         rows: Cow::Owned(kept),

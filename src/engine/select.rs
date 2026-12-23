@@ -537,7 +537,7 @@ fn execute_regular_rows(
             .map(|(key, offset)| (key.clone(), offset + base_offset))
             .collect::<HashMap<_, _>>()
     });
-    let slice = active[start..end].to_vec();
+    let slice = &active[start..end];
     let augmented_rows = window_values.map(|values| {
         slice
             .iter()

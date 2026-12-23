@@ -307,11 +307,21 @@ fn parse_cell(cell: &str) -> Value {
         return Value::Text(cell.to_string());
     }
 
-    let lower = trimmed.to_lowercase();
-    if lower == "true" {
+    // ASCII cells are the common case and can be compared without allocating
+    // a lowercased copy; non-ASCII falls back to Unicode lowercasing.
+    let (is_true, is_false) = if trimmed.is_ascii() {
+        (
+            trimmed.eq_ignore_ascii_case("true"),
+            trimmed.eq_ignore_ascii_case("false"),
+        )
+    } else {
+        let lower = trimmed.to_lowercase();
+        (lower == "true", lower == "false")
+    };
+    if is_true {
         return Value::Bool(true);
     }
-    if lower == "false" {
+    if is_false {
         return Value::Bool(false);
     }
 

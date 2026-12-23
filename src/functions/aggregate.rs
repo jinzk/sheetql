@@ -56,24 +56,35 @@ fn cached_argument_values(
     Ok(values)
 }
 
-fn cached_summary(ctx: &EvalContext, expr: &Expr) -> Result<AggregateSummary, Error> {
-    let key = ctx.expr_id(expr);
+fn cached_summary(
+    ctx: &EvalContext,
+    expr: &Expr,
+    distinct: bool,
+) -> Result<std::sync::Arc<AggregateSummary>, Error> {
+    let key = (ctx.expr_id(expr), distinct);
     let state = ctx
         .group_state
         .ok_or("Aggregate evaluation requires a group state")?;
     if let Some(summary) = state.borrow().summaries.get(&key) {
-        return Ok(summary.clone());
+        return Ok(std::sync::Arc::clone(summary));
     }
-    let summary = AggregateSummary::from_values(cached_argument_values(ctx, expr)?.iter());
-    state.borrow_mut().summaries.insert(key, summary.clone());
+    let summary = std::sync::Arc::new(AggregateSummary::from_values(
+        cached_argument_values(ctx, expr)?.iter(),
+        distinct,
+    ));
+    state
+        .borrow_mut()
+        .summaries
+        .insert(key, std::sync::Arc::clone(&summary));
     Ok(summary)
 }
 
 fn eval_count(ctx: &EvalContext, args: &FnArgs) -> Result<Value, Error> {
     let expr = args.first_expr();
     if let Some(expr) = expr {
-        let summary = cached_summary(ctx, expr)?;
-        let count = if matches!(args, FnArgs::Distinct(_)) {
+        let distinct = matches!(args, FnArgs::Distinct(_));
+        let summary = cached_summary(ctx, expr, distinct)?;
+        let count = if distinct {
             summary.distinct_count
         } else {
             summary.count
@@ -93,11 +104,12 @@ fn eval_sum(ctx: &EvalContext, args: &FnArgs) -> Result<Value, Error> {
     let Some(expr) = args.first_expr() else {
         return Err("Aggregate expects one argument".into());
     };
-    let summary = cached_summary(ctx, expr)?;
-    if let Some(value) = summary.non_numeric {
+    let distinct = matches!(args, FnArgs::Distinct(_));
+    let summary = cached_summary(ctx, expr, distinct)?;
+    if let Some(value) = &summary.non_numeric {
         return Err(format!("Aggregate expects numeric values, got `{value}`").into());
     }
-    let numeric_count = if matches!(args, FnArgs::Distinct(_)) {
+    let numeric_count = if distinct {
         summary.distinct_numeric_count
     } else {
         summary.numeric_count
@@ -105,7 +117,6 @@ fn eval_sum(ctx: &EvalContext, args: &FnArgs) -> Result<Value, Error> {
     if numeric_count == 0 {
         return Ok(Value::Null);
     }
-    let distinct = matches!(args, FnArgs::Distinct(_));
     let is_float = if distinct {
         summary.distinct_is_float
     } else {
@@ -139,11 +150,12 @@ fn eval_avg(ctx: &EvalContext, args: &FnArgs) -> Result<Value, Error> {
     let Some(expr) = args.first_expr() else {
         return Err("Aggregate expects one argument".into());
     };
-    let summary = cached_summary(ctx, expr)?;
-    if let Some(value) = summary.non_numeric {
+    let distinct = matches!(args, FnArgs::Distinct(_));
+    let summary = cached_summary(ctx, expr, distinct)?;
+    if let Some(value) = &summary.non_numeric {
         return Err(format!("Aggregate expects numeric values, got `{value}`").into());
     }
-    let numeric_count = if matches!(args, FnArgs::Distinct(_)) {
+    let numeric_count = if distinct {
         summary.distinct_numeric_count
     } else {
         summary.numeric_count
@@ -151,7 +163,7 @@ fn eval_avg(ctx: &EvalContext, args: &FnArgs) -> Result<Value, Error> {
     if numeric_count == 0 {
         return Ok(Value::Null);
     }
-    let sum = if matches!(args, FnArgs::Distinct(_)) {
+    let sum = if distinct {
         summary.distinct_sum_float
     } else {
         summary.sum_float

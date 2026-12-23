@@ -219,7 +219,15 @@ fn temporal_cmp(a: &Value, b: &Value) -> Option<Ordering> {
     Some(value_a.cmp(&value_b))
 }
 
-fn temporal_value(value: &Value) -> Option<(TemporalKind, String)> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum TemporalKey {
+    Date(NaiveDate),
+    /// Whole seconds since the epoch, matching the previous second-granularity
+    /// comparison of formatted datetimes.
+    DateTime(i64),
+}
+
+fn temporal_value(value: &Value) -> Option<(TemporalKind, TemporalKey)> {
     let text = match value {
         Value::Date(text) => text.as_str(),
         Value::DateTime(text) => text.as_str(),
@@ -238,7 +246,7 @@ fn temporal_value(value: &Value) -> Option<(TemporalKind, String)> {
     let date = NaiveDate::from_ymd_opt(year, month, day)?;
     let has_time = trimmed.contains(char::is_whitespace);
     if !has_time {
-        return Some((TemporalKind::Date, date.format("%Y-%m-%d").to_string()));
+        return Some((TemporalKind::Date, TemporalKey::Date(date)));
     }
 
     let time = trimmed.split_once(char::is_whitespace)?.1.trim();
@@ -248,7 +256,7 @@ fn temporal_value(value: &Value) -> Option<(TemporalKind, String)> {
         .ok()?;
     Some((
         TemporalKind::DateTime,
-        datetime.format("%Y-%m-%d %H:%M:%S").to_string(),
+        TemporalKey::DateTime(datetime.and_utc().timestamp()),
     ))
 }
 

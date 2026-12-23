@@ -159,10 +159,11 @@ pub(crate) fn cross_combine(
     left_rows: &[Vec<Value>],
     right_rows: &[Vec<Value>],
 ) -> Vec<Vec<Value>> {
-    let mut output = Vec::new();
+    let mut output = Vec::with_capacity(left_rows.len() * right_rows.len());
     for left in left_rows {
         for right in right_rows {
-            let mut combined = left.clone();
+            let mut combined = Vec::with_capacity(left.len() + right.len());
+            combined.extend_from_slice(left);
             combined.extend_from_slice(right);
             output.push(combined);
         }
