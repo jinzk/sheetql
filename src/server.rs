@@ -483,7 +483,11 @@ mod tests {
     #[test]
     fn export_root_rejects_absolute_and_parent_paths() {
         let mut schema = schema();
-        for path in ["../out.csv", "C:\\out.csv"] {
+        // Use a platform-native absolute path: `C:\out.csv` is only absolute
+        // on Windows, and `/out.csv` only on Unix.
+        let absolute = std::env::temp_dir().join("sheetql_export_absolute.csv");
+        let absolute = absolute.to_str().expect("temp path is utf-8");
+        for path in ["../out.csv", absolute] {
             let response = match handle_request(
                 &mut schema,
                 &json!({ "op": "export", "sql": "SELECT 1", "path": path }),
