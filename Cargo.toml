@@ -12,6 +12,11 @@ keywords = ["cli", "sql", "xlsx", "xls", "csv", "sheetql"]
 categories = ["command-line-utilities"]
 exclude = [".github/**", "docs/**", "media/**", "scripts/**"]
 
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
 [dependencies]
 sqlparser = { version = "0.62", features = ["visitor"] }
 calamine = "0.36"
