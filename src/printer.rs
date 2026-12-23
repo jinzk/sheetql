@@ -14,7 +14,7 @@ pub enum OutputFormat {
 impl OutputFormat {
     /// Parse an output format name. `render` and `table` are synonyms, and the
     /// input is matched case-insensitively. Returns `None` for unknown names.
-    pub fn from_str(format: &str) -> Option<OutputFormat> {
+    pub fn parse(format: &str) -> Option<OutputFormat> {
         match format.to_lowercase().as_str() {
             "csv" => Some(OutputFormat::Csv),
             "json" => Some(OutputFormat::Json),
@@ -324,14 +324,14 @@ mod tests {
 
     #[test]
     fn output_format_parses_aliases_case_insensitively() {
-        assert_eq!(OutputFormat::from_str("csv"), Some(OutputFormat::Csv));
-        assert_eq!(OutputFormat::from_str("CSV"), Some(OutputFormat::Csv));
-        assert_eq!(OutputFormat::from_str("json"), Some(OutputFormat::Json));
-        assert_eq!(OutputFormat::from_str("yaml"), Some(OutputFormat::Yaml));
-        assert_eq!(OutputFormat::from_str("render"), Some(OutputFormat::Table));
-        assert_eq!(OutputFormat::from_str("table"), Some(OutputFormat::Table));
-        assert_eq!(OutputFormat::from_str("Table"), Some(OutputFormat::Table));
-        assert_eq!(OutputFormat::from_str("xml"), None);
-        assert_eq!(OutputFormat::from_str(""), None);
+        assert_eq!(OutputFormat::parse("csv"), Some(OutputFormat::Csv));
+        assert_eq!(OutputFormat::parse("CSV"), Some(OutputFormat::Csv));
+        assert_eq!(OutputFormat::parse("json"), Some(OutputFormat::Json));
+        assert_eq!(OutputFormat::parse("yaml"), Some(OutputFormat::Yaml));
+        assert_eq!(OutputFormat::parse("render"), Some(OutputFormat::Table));
+        assert_eq!(OutputFormat::parse("table"), Some(OutputFormat::Table));
+        assert_eq!(OutputFormat::parse("Table"), Some(OutputFormat::Table));
+        assert_eq!(OutputFormat::parse("xml"), None);
+        assert_eq!(OutputFormat::parse(""), None);
     }
 }

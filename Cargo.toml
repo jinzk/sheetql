@@ -12,11 +12,6 @@ keywords = ["cli", "sql", "xlsx", "xls", "csv", "sheetql"]
 categories = ["command-line-utilities"]
 exclude = [".github/**", "docs/**", "media/**", "scripts/**"]
 
-[profile.release]
-lto = true
-codegen-units = 1
-strip = true
-
 [dependencies]
 sqlparser = { version = "0.62", features = ["visitor"] }
 calamine = "0.36"
@@ -29,3 +24,15 @@ unicode-width = "0.2.2"
 ratatui = "0.30"
 crossterm = "0.29"
 url = "2"
+
+[dev-dependencies]
+criterion = "0.8"
+
+[[bench]]
+name = "query"
+harness = false
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

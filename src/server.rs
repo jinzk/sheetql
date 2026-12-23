@@ -96,7 +96,7 @@ fn handle_query(schema: &mut Schema, request: &JsonValue) -> JsonValue {
         .get("format")
         .and_then(JsonValue::as_str)
         .unwrap_or("json");
-    let output_format = match printer::OutputFormat::from_str(format) {
+    let output_format = match printer::OutputFormat::parse(format) {
         Some(output_format) => output_format,
         None => {
             return error_response(

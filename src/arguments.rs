@@ -120,7 +120,7 @@ pub fn parse_arguments(args: &[String]) -> Command {
             },
             "--output" | "-o" => match take_value(args, &mut arg_index, arg, "the output format") {
                 Ok(output) => {
-                    arguments.output_format = match OutputFormat::from_str(output) {
+                    arguments.output_format = match OutputFormat::parse(output) {
                         Some(format) => format,
                         None => {
                             return Command::Error(
