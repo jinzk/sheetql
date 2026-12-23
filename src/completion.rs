@@ -244,10 +244,8 @@ pub fn should_suggest(line: &str) -> bool {
         return false;
     }
     let prefix = current_prefix(line);
-    if !prefix.is_empty() && prefix.parse::<f64>().is_ok() {
-        return false;
-    }
-    true
+    // No popup after a numeric value such as `LIMIT 10`.
+    prefix.is_empty() || prefix.parse::<f64>().is_err()
 }
 
 /// Byte length of the partial word before the cursor. Used to strip the
