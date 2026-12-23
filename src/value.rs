@@ -53,6 +53,17 @@ impl Value {
         }
     }
 
+    /// Like [`Self::to_display_string`], but borrows the stored text for
+    /// string-backed variants instead of cloning it.
+    pub fn display_text(&self) -> std::borrow::Cow<'_, str> {
+        match self {
+            Value::Text(value) | Value::Date(value) | Value::DateTime(value) => {
+                std::borrow::Cow::Borrowed(value)
+            }
+            other => std::borrow::Cow::Owned(other.to_display_string()),
+        }
+    }
+
     pub fn to_display_string(&self) -> String {
         match self {
             Value::Int(value) => value.to_string(),

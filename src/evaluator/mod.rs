@@ -24,7 +24,6 @@ pub use like::like_match;
 pub(crate) use runtime::{
     CorrelationExpr, OuterScope, QueryRuntime, SubqueryExecutor, SubqueryResult,
 };
-use like::like_values;
 use runtime::{scalar_subquery, subquery_result};
 use trivalue::TriBool;
 
@@ -198,16 +197,7 @@ pub fn eval_expr(ctx: &EvalContext, expr: &Expr, current: &[Value]) -> Result<Va
     match expr {
         Expr::Value(ValueWithSpan { value, .. }) => eval_sql_value(value),
         Expr::Identifier(ident) => resolve_column(ctx, &ident.value, current),
-        Expr::CompoundIdentifier(parts) => {
-            let mut name_parts: Vec<String> =
-                parts.iter().map(|p| p.value.to_lowercase()).collect();
-            if name_parts.len() < 2 {
-                return Err("Invalid compound identifier".to_string().into());
-            }
-            let column = name_parts.pop().unwrap();
-            let qualifier = name_parts.join(".");
-            resolve_column(ctx, &format!("{}.{}", qualifier, column), current)
-        }
+        Expr::CompoundIdentifier(parts) => resolve_compound_column(ctx, parts, current),
         Expr::Nested(inner) => eval_expr(ctx, inner, current),
         Expr::BinaryOp { left, op, right } => {
             if matches!(op, BinaryOperator::And | BinaryOperator::Or) {
@@ -403,10 +393,6 @@ fn eval_like(
     current: &[Value],
 ) -> Result<Value, Error> {
     let value = eval_expr(ctx, expr, current)?;
-    let pattern = eval_expr(ctx, pattern, current)?;
-    if value.is_null() || pattern.is_null() {
-        return Ok(Value::Null);
-    }
     let escape = match escape_char {
         Some(v) => match eval_sql_value(&v.value) {
             Ok(Value::Text(s)) => s.chars().next(),
@@ -414,7 +400,31 @@ fn eval_like(
         },
         None => None,
     };
-    let matched = like_values(&value, &pattern, case_insensitive, escape)?;
+    // String-literal patterns are matched in place: evaluating them would
+    // clone the text for every row.
+    let matched = match pattern {
+        Expr::Value(ValueWithSpan {
+            value: SqlValue::SingleQuotedString(text) | SqlValue::DoubleQuotedString(text),
+            ..
+        }) => {
+            if value.is_null() {
+                return Ok(Value::Null);
+            }
+            like_match(&value.display_text(), text, case_insensitive, escape)
+        }
+        _ => {
+            let pattern = eval_expr(ctx, pattern, current)?;
+            if value.is_null() || pattern.is_null() {
+                return Ok(Value::Null);
+            }
+            like_match(
+                &value.display_text(),
+                &pattern.display_text(),
+                case_insensitive,
+                escape,
+            )
+        }
+    };
     Ok(Value::Bool(if negated { !matched } else { matched }))
 }
 
@@ -437,7 +447,44 @@ fn eval_sql_value(value: &SqlValue) -> Result<Value, Error> {
     }
 }
 
+/// Resolve `qualifier.column` references. When the bare column name is
+/// unambiguous the qualifier cannot change the answer, so the joined name is
+/// only built for genuinely ambiguous or missing columns.
+fn resolve_compound_column(
+    ctx: &EvalContext,
+    parts: &[sqlparser::ast::Ident],
+    current: &[Value],
+) -> Result<Value, Error> {
+    if let Some(column) = parts.last()
+        && let Some(index) = ctx.columns.get(column.value.as_str())
+        && *index != usize::MAX
+    {
+        return Ok(current.get(*index).cloned().unwrap_or(Value::Null));
+    }
+    let mut name_parts: Vec<String> = parts.iter().map(|p| p.value.to_lowercase()).collect();
+    if name_parts.len() < 2 {
+        return Err("Invalid compound identifier".to_string().into());
+    }
+    let column = name_parts.pop().unwrap();
+    let qualifier = name_parts.join(".");
+    resolve_column(ctx, &format!("{}.{}", qualifier, column), current)
+}
+
 fn resolve_column(ctx: &EvalContext, name: &str, current: &[Value]) -> Result<Value, Error> {
+    let lowered = if name.is_ascii() && !name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        std::borrow::Cow::Borrowed(name)
+    } else {
+        std::borrow::Cow::Owned(name.to_lowercase())
+    };
+    resolve_column_normalized(ctx, name, &lowered, current)
+}
+
+fn resolve_column_normalized(
+    ctx: &EvalContext,
+    name: &str,
+    lowered: &str,
+    current: &[Value],
+) -> Result<Value, Error> {
     if let Some(index) = ctx.columns.get(name) {
         if *index == usize::MAX {
             return Err(
@@ -446,8 +493,7 @@ fn resolve_column(ctx: &EvalContext, name: &str, current: &[Value]) -> Result<Va
         }
         return Ok(current.get(*index).cloned().unwrap_or(Value::Null));
     }
-    let lowered = name.to_lowercase();
-    match ctx.columns.get(&lowered) {
+    match ctx.columns.get(lowered) {
         Some(index) if *index == usize::MAX => {
             Err(format!("Column `{lowered}` is ambiguous; qualify it with a table name").into())
         }
@@ -455,7 +501,7 @@ fn resolve_column(ctx: &EvalContext, name: &str, current: &[Value]) -> Result<Va
         None => {
             let mut scope = ctx.outer_scope;
             while let Some(current_scope) = scope {
-                if let Some(index) = current_scope.columns.get(&lowered) {
+                if let Some(index) = current_scope.columns.get(lowered) {
                     return Ok(current_scope
                         .row
                         .get(*index)

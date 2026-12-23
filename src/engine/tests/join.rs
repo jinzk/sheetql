@@ -65,6 +65,53 @@ fn inner_join_hashes_reversed_and_multiple_equality_keys() {
 }
 
 #[test]
+fn equi_join_emits_every_matching_pair_once() {
+    let mut database = Database::named("test");
+    database.add_table(Table {
+        name: "left_table".to_string(),
+        columns: vec!["key".to_string(), "label".to_string()],
+        rows: vec![
+            vec![Value::Int(1), Value::Text("l1".into())],
+            vec![Value::Int(1), Value::Text("l2".into())],
+            vec![Value::Int(2), Value::Text("l3".into())],
+        ],
+    });
+    database.add_table(Table {
+        name: "right_table".to_string(),
+        columns: vec!["key".to_string(), "label".to_string()],
+        rows: vec![
+            vec![Value::Int(1), Value::Text("r1".into())],
+            vec![Value::Int(1), Value::Text("r2".into())],
+            vec![Value::Int(3), Value::Text("r3".into())],
+        ],
+    });
+    let mut schema = Schema::new();
+    schema.add_database(database);
+    schema.set_current_database("test").unwrap();
+
+    let result = run(
+        &mut schema,
+        "SELECT l.label, r.label FROM left_table l JOIN right_table r ON l.key = r.key",
+    );
+    // key 1 appears twice on each side, so it produces four pairs; nothing else matches.
+    assert_eq!(result.rows.len(), 4);
+    let mut pairs: Vec<String> = result
+        .rows
+        .iter()
+        .map(|row| format!("{}-{}", row[0], row[1]))
+        .collect();
+    pairs.sort();
+    assert_eq!(pairs, vec!["l1-r1", "l1-r2", "l2-r1", "l2-r2"]);
+
+    // LEFT JOIN keeps the unmatched key-2 row exactly once.
+    let outer = run(
+        &mut schema,
+        "SELECT l.label FROM left_table l LEFT JOIN right_table r ON l.key = r.key",
+    );
+    assert_eq!(outer.rows.len(), 5);
+}
+
+#[test]
 fn left_join_keeps_unmatched_left_rows() {
     let mut schema = make_schema();
     let result = run(

@@ -247,33 +247,38 @@ fn hash_using_join(
     matched_left: &mut [bool],
     matched_right: &mut [bool],
 ) {
+    // Hash the smaller side and probe with the larger one. Matching pairs are
+    // emitted as they are found, so the join stays linear in the input size
+    // instead of re-scanning every left/right combination afterwards.
     let (build_left, build_rows): (bool, &[Vec<Value>]) = if left_rows.len() <= right_rows.len() {
         (true, left_rows)
     } else {
         (false, right_rows)
     };
+    let build_columns: Vec<usize> = pairs
+        .iter()
+        .map(|&(left, right)| if build_left { left } else { right })
+        .collect();
+    let probe_columns: Vec<usize> = pairs
+        .iter()
+        .map(|&(left, right)| if build_left { right } else { left })
+        .collect();
     let mut index: HashMap<Vec<GroupKey>, Vec<usize>> = HashMap::new();
     for (index_row, row) in build_rows.iter().enumerate() {
-        let columns = pairs
-            .iter()
-            .map(|&(left, right)| if build_left { left } else { right });
-        if columns.clone().any(|column| row[column].is_null()) {
+        if build_columns.iter().any(|&column| row[column].is_null()) {
             continue;
         }
         index
-            .entry(join_key(row, columns))
+            .entry(join_key(row, build_columns.iter().copied()))
             .or_default()
             .push(index_row);
     }
     let probe_rows = if build_left { right_rows } else { left_rows };
     for (probe_index, probe) in probe_rows.iter().enumerate() {
-        let columns = pairs
-            .iter()
-            .map(|&(left, right)| if build_left { right } else { left });
-        if columns.clone().any(|column| probe[column].is_null()) {
+        if probe_columns.iter().any(|&column| probe[column].is_null()) {
             continue;
         }
-        let key = join_key(probe, columns);
+        let key = join_key(probe, probe_columns.iter().copied());
         let Some(build_indices) = index.get(&key) else {
             continue;
         };
@@ -293,23 +298,9 @@ fn hash_using_join(
             }
             matched_left[left_index] = true;
             matched_right[right_index] = true;
-        }
-    }
-    for left_index in 0..left_rows.len() {
-        for right_index in 0..right_rows.len() {
-            if matched_left[left_index]
-                && matched_right[right_index]
-                && pairs.iter().all(|&(left, right)| {
-                    values_eq(
-                        &left_rows[left_index][left],
-                        &right_rows[right_index][right],
-                    )
-                })
-            {
-                let mut row = left_rows[left_index].clone();
-                row.extend_from_slice(&right_rows[right_index]);
-                output.push(row);
-            }
+            let mut row = left_rows[left_index].clone();
+            row.extend_from_slice(&right_rows[right_index]);
+            output.push(row);
         }
     }
 }

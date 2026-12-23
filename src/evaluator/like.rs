@@ -1,28 +1,27 @@
-use crate::error::Error;
-use crate::value::Value;
-
 /// Match `text` against a `LIKE` pattern (`%` any run, `_` one character),
 /// optionally case-insensitively and with an escape character.
 pub fn like_match(text: &str, pattern: &str, case_insensitive: bool, escape: Option<char>) -> bool {
-    let text: Vec<char> = if case_insensitive {
-        text.to_lowercase().chars().collect()
-    } else {
-        text.chars().collect()
-    };
-    let pattern_norm: String = if case_insensitive {
-        pattern.to_lowercase()
-    } else {
-        pattern.to_string()
-    };
-
-    enum Token {
-        Percent,
-        Underscore,
-        Literal(char),
+    // Common patterns (exact, `prefix%`, `%suffix`, `%middle%`) are matched
+    // directly without tokenizing, which keeps per-row evaluation allocation
+    // free for the shapes that appear in almost every query.
+    if escape.is_none()
+        && let Some(matched) = match_simple_pattern(text, pattern, case_insensitive)
+    {
+        return matched;
     }
+    let tokens = tokenize(pattern, escape);
+    match_tokens(text, &tokens, case_insensitive)
+}
 
-    let mut tokens: Vec<Token> = Vec::new();
-    let mut chars = pattern_norm.chars().peekable();
+enum Token {
+    Percent,
+    Underscore,
+    Literal(char),
+}
+
+fn tokenize(pattern: &str, escape: Option<char>) -> Vec<Token> {
+    let mut tokens = Vec::new();
+    let mut chars = pattern.chars();
     while let Some(c) = chars.next() {
         if Some(c) == escape {
             if let Some(next) = chars.next() {
@@ -37,61 +36,163 @@ pub fn like_match(text: &str, pattern: &str, case_insensitive: bool, escape: Opt
             tokens.push(Token::Literal(c));
         }
     }
-
-    let n = tokens.len();
-
-    // Fast path: a pattern with no wildcards is a plain equality check
-    // (LIKE is anchored on both ends).
-    if n > 0
-        && tokens
-            .iter()
-            .all(|token| matches!(token, Token::Literal(_)))
-    {
-        return text.iter().eq(tokens.iter().map(|token| match token {
-            Token::Literal(c) => c,
-            _ => unreachable!("checked above"),
-        }));
-    }
-
-    // Rolling two-row DP: O(n) memory instead of O(text_len * n).
-    let mut prev = vec![false; n + 1];
-    let mut curr = vec![false; n + 1];
-    prev[0] = true;
-    for j in 0..n {
-        if matches!(tokens[j], Token::Percent) {
-            prev[j + 1] = prev[j];
-        }
-    }
-
-    for &text_char in &text {
-        curr[0] = false;
-        for j in 0..n {
-            match tokens[j] {
-                Token::Percent => curr[j + 1] = curr[j] || prev[j + 1],
-                Token::Underscore => curr[j + 1] = prev[j],
-                Token::Literal(ch) => curr[j + 1] = prev[j] && text_char == ch,
-            }
-        }
-        std::mem::swap(&mut prev, &mut curr);
-    }
-
-    prev[n]
+    tokens
 }
 
-/// Apply a `LIKE` pattern to two evaluated `Value`s, treating a NULL operand
-/// as a non-match for the purpose of the boolean result.
-pub(crate) fn like_values(
-    value: &Value,
-    pattern: &Value,
-    case_insensitive: bool,
-    escape: Option<char>,
-) -> Result<bool, Error> {
-    if value.is_null() || pattern.is_null() {
-        return Ok(false);
+/// Fast paths for patterns made only of literals and `%` wildcards. Returns
+/// `None` when the pattern needs the general matcher (`_` or escapes).
+fn match_simple_pattern(text: &str, pattern: &str, case_insensitive: bool) -> Option<bool> {
+    if pattern.contains('_') {
+        return None;
     }
-    let text = value.to_display_string();
-    let pattern_text = pattern.to_display_string();
-    Ok(like_match(&text, &pattern_text, case_insensitive, escape))
+    let mut parts = pattern.split('%');
+    let first = parts.next().unwrap_or_default();
+    match (parts.next(), parts.next()) {
+        (None, _) => Some(text_eq(text, first, case_insensitive)),
+        (Some(tail), None) => {
+            if first.is_empty() {
+                Some(ends_with(text, tail, case_insensitive))
+            } else {
+                Some(match strip_prefix(text, first, case_insensitive) {
+                    Some(remaining) => ends_with(remaining, tail, case_insensitive),
+                    None => false,
+                })
+            }
+        }
+        (Some(middle), Some(tail)) if first.is_empty() && tail.is_empty() => {
+            Some(middle.is_empty() || contains(text, middle, case_insensitive))
+        }
+        _ => None,
+    }
+}
+
+/// Greedy wildcard matching with backtracking to the last `%`. Runs over
+/// `&str` slices, so matching never allocates. Worst case is O(text * pattern),
+/// the same as the dynamic-programming formulation, but the typical case is
+/// linear in the text length.
+fn match_tokens(text: &str, tokens: &[Token], case_insensitive: bool) -> bool {
+    let mut remaining = text;
+    let mut token_index = 0;
+    let mut star: Option<(usize, &str)> = None;
+
+    loop {
+        let step = match tokens.get(token_index) {
+            Some(Token::Literal(expected)) => match remaining.chars().next() {
+                Some(actual) if chars_eq(actual, *expected, case_insensitive) => {
+                    Step::Consume(actual.len_utf8())
+                }
+                _ => Step::Fail,
+            },
+            Some(Token::Underscore) => match remaining.chars().next() {
+                Some(actual) => Step::Consume(actual.len_utf8()),
+                None => Step::Fail,
+            },
+            Some(Token::Percent) => Step::Star,
+            None if remaining.is_empty() => return true,
+            None => Step::Fail,
+        };
+        match step {
+            Step::Consume(length) => {
+                remaining = &remaining[length..];
+                token_index += 1;
+            }
+            Step::Star => {
+                star = Some((token_index + 1, remaining));
+                token_index += 1;
+            }
+            Step::Fail => {
+                // Let the last `%` swallow one more character and retry from
+                // the token after it.
+                let Some((star_token, star_text)) = star else {
+                    return false;
+                };
+                let Some(consumed) = star_text.chars().next() else {
+                    return false;
+                };
+                let advanced = &star_text[consumed.len_utf8()..];
+                star = Some((star_token, advanced));
+                remaining = advanced;
+                token_index = star_token;
+            }
+        }
+    }
+}
+
+enum Step {
+    Consume(usize),
+    Star,
+    Fail,
+}
+
+fn chars_eq(actual: char, expected: char, case_insensitive: bool) -> bool {
+    if !case_insensitive {
+        return actual == expected;
+    }
+    if actual.is_ascii() && expected.is_ascii() {
+        actual.eq_ignore_ascii_case(&expected)
+    } else {
+        actual.to_lowercase().eq(expected.to_lowercase())
+    }
+}
+
+fn text_eq(text: &str, other: &str, case_insensitive: bool) -> bool {
+    if !case_insensitive {
+        return text == other;
+    }
+    if text.is_ascii() && other.is_ascii() {
+        return text.eq_ignore_ascii_case(other);
+    }
+    text.chars()
+        .flat_map(|c| c.to_lowercase())
+        .eq(other.chars().flat_map(|c| c.to_lowercase()))
+}
+
+fn strip_prefix<'a>(text: &'a str, prefix: &str, case_insensitive: bool) -> Option<&'a str> {
+    if !case_insensitive {
+        return text.strip_prefix(prefix);
+    }
+    let mut remaining = text;
+    for expected in prefix.chars() {
+        let actual = remaining.chars().next()?;
+        if !chars_eq(actual, expected, true) {
+            return None;
+        }
+        remaining = &remaining[actual.len_utf8()..];
+    }
+    Some(remaining)
+}
+
+fn starts_with(text: &str, prefix: &str, case_insensitive: bool) -> bool {
+    strip_prefix(text, prefix, case_insensitive).is_some()
+}
+
+fn ends_with(text: &str, suffix: &str, case_insensitive: bool) -> bool {
+    if !case_insensitive {
+        return text.ends_with(suffix);
+    }
+    let mut text_chars = text.chars().rev();
+    suffix.chars().rev().all(|expected| {
+        text_chars
+            .next()
+            .is_some_and(|actual| chars_eq(actual, expected, true))
+    })
+}
+
+fn contains(text: &str, needle: &str, case_insensitive: bool) -> bool {
+    if !case_insensitive {
+        return text.contains(needle);
+    }
+    let Some(first) = needle.chars().next() else {
+        return true;
+    };
+    let mut remaining = text;
+    while let Some(actual) = remaining.chars().next() {
+        if chars_eq(actual, first, true) && starts_with(remaining, needle, true) {
+            return true;
+        }
+        remaining = &remaining[actual.len_utf8()..];
+    }
+    false
 }
 
 #[cfg(test)]
@@ -106,7 +207,6 @@ mod tests {
 
     #[test]
     fn like_match_escape_can_quote_wildcards() {
-        // `!%` and `!_` match the literal wildcard characters.
         assert!(like_match("a%b", "a!%b", false, Some('!')));
         assert!(like_match("a_b", "a!_b", false, Some('!')));
         assert!(!like_match("axb", "a!%b", false, Some('!')));
@@ -136,9 +236,36 @@ mod tests {
     }
 
     #[test]
+    fn like_match_fast_paths_agree_with_general_matcher() {
+        // Exact, prefix, suffix and contains shapes.
+        assert!(like_match("hello", "hello", false, None));
+        assert!(!like_match("hello", "hell", false, None));
+        assert!(like_match("hello", "he%", false, None));
+        assert!(!like_match("hello", "ho%", false, None));
+        assert!(like_match("hello", "%llo", false, None));
+        assert!(!like_match("hello", "%ll", false, None));
+        assert!(like_match("hello", "%ell%", false, None));
+        assert!(!like_match("hello", "%ellx%", false, None));
+        assert!(like_match("hello", "h%o", false, None));
+        assert!(!like_match("hello", "h%x", false, None));
+    }
+
+    #[test]
+    fn like_match_backtracks_across_several_percents() {
+        assert!(like_match("abcabc", "a%c", false, None));
+        assert!(like_match("abcabc", "%b%b%", false, None));
+        assert!(like_match("axbxb", "%b%b", false, None));
+        assert!(!like_match("axbxc", "%b%b", false, None));
+        assert!(like_match("mississippi", "m%ss%pp%", false, None));
+    }
+
+    #[test]
     fn like_match_case_insensitive_handles_unicode() {
         assert!(like_match("ABC", "abc", true, None));
         assert!(like_match("ÄBC", "äbc", true, None));
         assert!(!like_match("ABC", "abc", false, None));
+        assert!(like_match("Hello World", "%WORLD", true, None));
+        assert!(like_match("Hello World", "hello%", true, None));
+        assert!(like_match("Hello World", "%o W%", true, None));
     }
 }

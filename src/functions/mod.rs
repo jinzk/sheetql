@@ -92,12 +92,28 @@ impl<'a> FnArgs<'a> {
     }
 }
 
+/// Lowercase function name without allocating when the parsed spelling is
+/// already lowercase (the common case after expression rewriting).
+fn normalized_name(name: &sqlparser::ast::ObjectName) -> std::borrow::Cow<'_, str> {
+    match name.0.as_slice() {
+        [part] => match part.as_ident() {
+            Some(ident) if !ident.value.bytes().any(|byte| byte.is_ascii_uppercase()) => {
+                std::borrow::Cow::Borrowed(ident.value.as_str())
+            }
+            Some(ident) => std::borrow::Cow::Owned(ident.value.to_ascii_lowercase()),
+            None => std::borrow::Cow::Owned(name.to_string().to_lowercase()),
+        },
+        _ => std::borrow::Cow::Owned(name.to_string().to_lowercase()),
+    }
+}
+
 pub fn eval_function(
     ctx: &EvalContext,
     func: &Function,
     current: &[Value],
 ) -> Result<Value, Error> {
-    let name = func.name.to_string().to_lowercase();
+    let name = normalized_name(&func.name);
+    let name = name.as_ref();
     if func.over.is_some() {
         // The value of a window function call is computed up front over the
         // whole active row set; per-row evaluation just reads the precomputed
@@ -110,34 +126,34 @@ pub fn eval_function(
     }
     let args = parse_function_args(&func.args)?;
 
-    if AGGREGATE_FUNCTIONS.contains(&name.as_str()) {
-        return aggregate::eval(ctx, &name, &args);
+    if AGGREGATE_FUNCTIONS.contains(&name) {
+        return aggregate::eval(ctx, name, &args);
     }
 
     // NULL-coalescing functions short-circuit, so their arguments are
     // evaluated lazily instead of up front (`COALESCE(NULL, 1/0)` is 1).
-    if let Some(value) = null::eval_lazy(ctx, &name, &args, current)? {
+    if let Some(value) = null::eval_lazy(ctx, name, &args, current)? {
         return Ok(value);
     }
 
     let values = eval_scalar_args(ctx, &args, current)?;
 
-    if let Some(value) = null::eval(&name, &values)? {
+    if let Some(value) = null::eval(name, &values)? {
         return Ok(value);
     }
-    if let Some(value) = string::eval(&name, &values)? {
+    if let Some(value) = string::eval(name, &values)? {
         return Ok(value);
     }
-    if let Some(value) = math::eval(&name, &values)? {
+    if let Some(value) = math::eval(name, &values)? {
         return Ok(value);
     }
-    if let Some(value) = date::eval(&name, &values, &ctx.now)? {
+    if let Some(value) = date::eval(name, &values, &ctx.now)? {
         return Ok(value);
     }
-    if let Some(value) = json::eval(&name, &values)? {
+    if let Some(value) = json::eval(name, &values)? {
         return Ok(value);
     }
-    if let Some(value) = url::eval(&name, &values)? {
+    if let Some(value) = url::eval(name, &values)? {
         return Ok(value);
     }
 
