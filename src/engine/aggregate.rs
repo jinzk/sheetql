@@ -4,7 +4,7 @@ use chrono::{DateTime, Local};
 
 use crate::engine::plan::ExprPlan;
 use crate::error::Error;
-use crate::evaluator::{EvalContext, QueryRuntime, eval_expr};
+use crate::evaluator::{EvalContext, QueryRuntime, eval_compiled};
 use crate::value::{GroupKey, Value, group_key};
 
 use super::ordering::order_keys;
@@ -41,7 +41,7 @@ pub(crate) fn build_groups(
         let mut key = Vec::with_capacity(sources.len());
         for source in sources {
             let value = match source {
-                PlannedGroupSource::Expr(id) => eval_expr(&ctx, expr_plan.expression(*id), row)?,
+                PlannedGroupSource::Expr(id) => eval_compiled(&ctx, expr_plan.compiled(*id), row)?,
                 PlannedGroupSource::Column(column_index) => {
                     row.get(*column_index).cloned().unwrap_or(Value::Null)
                 }
@@ -104,7 +104,7 @@ pub(crate) fn execute_aggregate_rows(
         .with_outer_scope(&current_scope);
         let representative = super::select::representative_row(rows, group);
         if let Some(id) = having
-            && !eval_expr(&ctx, expr_plan.expression(id), representative)?.truthy()
+            && !eval_compiled(&ctx, expr_plan.compiled(id), representative)?.truthy()
         {
             continue;
         }

@@ -4,7 +4,7 @@ use crate::engine::join::ColumnRef;
 use crate::engine::plan::ExprPlan;
 use crate::engine::rewrite::ExprRewriter;
 use crate::error::Error;
-use crate::evaluator::{EvalContext, ExprId, eval_expr};
+use crate::evaluator::{EvalContext, ExprId, eval_compiled};
 use crate::value::Value;
 
 #[derive(Debug)]
@@ -82,7 +82,7 @@ pub(crate) fn project(
                 Ok(row.get(*index).cloned().unwrap_or(Value::Null))
             }
             PlannedProjectionItem::Expression { id, .. } => {
-                eval_expr(ctx, expr_plan.expression(*id), row)
+                eval_compiled(ctx, expr_plan.compiled(*id), row)
             }
         })
         .collect()

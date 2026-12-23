@@ -166,6 +166,8 @@ pub(crate) fn execute_select_output_impl<'a>(
         &group_exprs,
         &plan,
         &order_terms,
+        &lookup,
+        &window_plan.offset_by_key,
     );
     let planned_projection = plan
         .iter()
@@ -578,6 +580,9 @@ fn execute_regular_rows(
         if let Some(resolver) = &window_resolver {
             ctx = ctx.with_window_resolver(resolver);
         }
+        if window_values.is_some() {
+            ctx = ctx.with_window_base(base_offset);
+        }
         let output = project(&ctx, projection, eval_row, expr_plan)?;
         let keys = order_keys(order_terms, &ctx, &output, eval_row, expr_plan)?;
         if let Some(heap) = top_n.as_deref_mut() {
@@ -611,6 +616,7 @@ mod plan_tests {
         let mut plan = ExprPlan {
             expressions: Vec::new(),
             ids: HashMap::new(),
+            compiled: Vec::new(),
         };
         plan.register_tree(&first);
         plan.register_tree(&second);
@@ -625,6 +631,7 @@ mod plan_tests {
         let mut plan = ExprPlan {
             expressions: Vec::new(),
             ids: HashMap::new(),
+            compiled: Vec::new(),
         };
         plan.register_tree(&root);
         let mut ids: Vec<usize> = plan.ids.values().map(|id| id.0).collect();

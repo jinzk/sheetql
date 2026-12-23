@@ -3,7 +3,7 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast::{Expr, Visit, Visitor};
 
-use crate::evaluator::{ExprId, ExprIds};
+use crate::evaluator::{CompileContext, CompiledExpr, ExprId, ExprIds, compile};
 
 use super::projection::{PlannedProjectionItem, ProjectionItem};
 use super::select::{OrderSource, OrderTerm, PlannedGroupSource, PlannedOrderTerm};
@@ -22,6 +22,8 @@ pub(crate) struct QueryPlan {
 pub(crate) struct ExprPlan {
     pub(crate) expressions: Vec<Expr>,
     pub(crate) ids: ExprIds,
+    /// Precompiled form of every expression, parallel to `expressions`.
+    pub(crate) compiled: Vec<CompiledExpr>,
 }
 
 impl ExprPlan {
@@ -36,16 +38,23 @@ impl ExprPlan {
         &self.expressions[id.0]
     }
 
+    pub(crate) fn compiled(&self, id: ExprId) -> &CompiledExpr {
+        &self.compiled[id.0]
+    }
+
     pub(crate) fn build(
         selection: Option<&Expr>,
         having: Option<&Expr>,
         groups: &[Expr],
         projection: &[ProjectionItem],
         order: &[OrderTerm],
+        columns: &HashMap<String, usize>,
+        window_columns: &HashMap<Expr, usize>,
     ) -> Self {
         let mut plan = Self {
             expressions: Vec::new(),
             ids: HashMap::new(),
+            compiled: Vec::new(),
         };
         let mut register = |expr: &Expr| plan.register_tree(expr);
         selection.into_iter().for_each(&mut register);
@@ -61,6 +70,18 @@ impl ExprPlan {
                 register(expr);
             }
         }
+        let compiled: Vec<CompiledExpr> = {
+            let context = CompileContext {
+                columns,
+                expr_ids: &plan.ids,
+                window_columns,
+            };
+            plan.expressions
+                .iter()
+                .map(|expr| compile(expr, &context))
+                .collect()
+        };
+        plan.compiled = compiled;
         plan
     }
 

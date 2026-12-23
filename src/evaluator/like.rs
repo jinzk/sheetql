@@ -1,18 +1,46 @@
+/// A `LIKE` pattern compiled once and reused across rows.
+#[derive(Debug, Clone)]
+pub(crate) struct LikePattern {
+    pattern: String,
+    tokens: Vec<Token>,
+    has_escape: bool,
+}
+
+impl LikePattern {
+    pub(crate) fn new(pattern: &str, escape: Option<char>) -> Self {
+        Self {
+            pattern: pattern.to_string(),
+            tokens: tokenize(pattern, escape),
+            has_escape: escape.is_some(),
+        }
+    }
+
+    pub(crate) fn matches(&self, text: &str, case_insensitive: bool) -> bool {
+        // Common patterns (exact, `prefix%`, `%suffix`, `%middle%`) are matched
+        // directly without touching the token list, which keeps per-row
+        // evaluation allocation free for the shapes that appear in almost
+        // every query. Escaped patterns need the token list.
+        if !self.has_escape
+            && let Some(matched) = match_simple_pattern(text, &self.pattern, case_insensitive)
+        {
+            return matched;
+        }
+        match_tokens(text, &self.tokens, case_insensitive)
+    }
+}
+
 /// Match `text` against a `LIKE` pattern (`%` any run, `_` one character),
 /// optionally case-insensitively and with an escape character.
 pub fn like_match(text: &str, pattern: &str, case_insensitive: bool, escape: Option<char>) -> bool {
-    // Common patterns (exact, `prefix%`, `%suffix`, `%middle%`) are matched
-    // directly without tokenizing, which keeps per-row evaluation allocation
-    // free for the shapes that appear in almost every query.
     if escape.is_none()
         && let Some(matched) = match_simple_pattern(text, pattern, case_insensitive)
     {
         return matched;
     }
-    let tokens = tokenize(pattern, escape);
-    match_tokens(text, &tokens, case_insensitive)
+    LikePattern::new(pattern, escape).matches(text, case_insensitive)
 }
 
+#[derive(Debug, Clone)]
 enum Token {
     Percent,
     Underscore,

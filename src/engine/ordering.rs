@@ -8,7 +8,7 @@ use crate::engine::projection::ProjectionItem;
 use crate::engine::rewrite::{AliasPrecedence, ExprRewriter, ordinal_literal};
 use crate::engine::select::{OrderSource, OrderTerm, PlannedOrderSource, PlannedOrderTerm};
 use crate::error::Error;
-use crate::evaluator::{EvalContext, eval_expr};
+use crate::evaluator::{EvalContext, eval_compiled};
 use crate::value::{Value, values_partial_cmp};
 
 pub(crate) fn order_terms(
@@ -55,7 +55,7 @@ pub(crate) fn order_keys(
         .iter()
         .map(|term| match &term.source {
             PlannedOrderSource::Ordinal(position) => Ok(out[position - 1].clone()),
-            PlannedOrderSource::Expr(id) => eval_expr(ctx, expr_plan.expression(*id), source_row),
+            PlannedOrderSource::Expr(id) => eval_compiled(ctx, expr_plan.compiled(*id), source_row),
         })
         .collect()
 }

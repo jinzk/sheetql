@@ -14,18 +14,21 @@ use crate::value::values_partial_cmp;
 use crate::value::Value;
 
 mod aggregate;
+mod compiled;
 mod like;
 mod runtime;
 mod trivalue;
 
 pub use aggregate::AggregateSummary;
 pub(crate) use aggregate::GroupState;
+pub(crate) use compiled::{CompileContext, CompiledExpr, compile, eval as eval_compiled};
 pub use like::like_match;
+pub(crate) use like::LikePattern;
 pub(crate) use runtime::{
     CorrelationExpr, OuterScope, QueryRuntime, SubqueryExecutor, SubqueryResult,
 };
 use runtime::{scalar_subquery, subquery_result};
-use trivalue::TriBool;
+pub(crate) use trivalue::TriBool;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct ExprId(pub(crate) usize);
@@ -50,6 +53,9 @@ pub struct EvalContext<'a> {
     /// its computed value in the augmented `current` row. Set for queries that
     /// use window functions.
     pub(crate) window_resolver: Option<&'a HashMap<Expr, usize>>,
+    /// Offset of the first window value in an augmented row. Compiled window
+    /// references index it directly instead of hashing the function AST.
+    pub(crate) window_base: Option<usize>,
 }
 
 static EMPTY_COLUMNS: std::sync::OnceLock<HashMap<String, usize>> = std::sync::OnceLock::new();
@@ -93,6 +99,7 @@ impl<'a> EvalContext<'a> {
             subquery_executor: None,
             outer_scope: None,
             window_resolver: None,
+            window_base: None,
         }
     }
 
@@ -168,6 +175,11 @@ impl<'a> EvalContext<'a> {
         self
     }
 
+    pub(crate) fn with_window_base(mut self, base: usize) -> Self {
+        self.window_base = Some(base);
+        self
+    }
+
     /// The value of the window column at the given canonical key, read from the
     /// augmented current row.
     pub(crate) fn window_value(&self, key: &Expr, current: &[Value]) -> Option<Value> {
@@ -189,6 +201,7 @@ impl<'a> EvalContext<'a> {
             subquery_executor: None,
             outer_scope: None,
             window_resolver: None,
+            window_base: None,
         }
     }
 }
@@ -428,7 +441,7 @@ fn eval_like(
     Ok(Value::Bool(if negated { !matched } else { matched }))
 }
 
-fn eval_sql_value(value: &SqlValue) -> Result<Value, Error> {
+pub(crate) fn eval_sql_value(value: &SqlValue) -> Result<Value, Error> {
     match value {
         SqlValue::Number(number, _) => {
             if let Ok(parsed) = number.parse::<i64>() {
@@ -515,7 +528,7 @@ fn resolve_column_normalized(
     }
 }
 
-fn eval_binary(op: &BinaryOperator, lhs: Value, rhs: Value) -> Result<Value, Error> {
+pub(crate) fn eval_binary(op: &BinaryOperator, lhs: Value, rhs: Value) -> Result<Value, Error> {
     match op {
         BinaryOperator::Plus
         | BinaryOperator::Minus
@@ -659,7 +672,7 @@ fn eval_logic(
     .into_value())
 }
 
-fn eval_unary(op: &UnaryOperator, value: Value) -> Result<Value, Error> {
+pub(crate) fn eval_unary(op: &UnaryOperator, value: Value) -> Result<Value, Error> {
     match op {
         UnaryOperator::Plus => Ok(value),
         UnaryOperator::Minus => {
@@ -737,7 +750,7 @@ fn eval_between(
     })
 }
 
-fn compare_predicate(
+pub(crate) fn compare_predicate(
     left: &Value,
     right: &Value,
     predicate: impl FnOnce(std::cmp::Ordering) -> bool,
@@ -805,7 +818,7 @@ fn trim_string(value: &str, side: TrimWhereField, what: Option<&str>) -> String 
     }
 }
 
-fn cast_value(value: Value, data_type: &SqlDataType) -> Result<Value, Error> {
+pub(crate) fn cast_value(value: Value, data_type: &SqlDataType) -> Result<Value, Error> {
     match data_type {
         SqlDataType::Int(_)
         | SqlDataType::Integer(_)

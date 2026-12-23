@@ -5,13 +5,59 @@ use sqlparser::ast::{Expr, Visit, Visitor};
 
 use crate::error::Error;
 use crate::evaluator::eval_expr;
-use crate::evaluator::{AggregateSummary, EvalContext};
+use crate::evaluator::{
+    AggregateSummary, CompiledExpr, EvalContext, ExprId, eval_compiled as eval_compiled_expr,
+};
 use crate::functions::FnArgs;
 use crate::functions::require_arity_len;
 use crate::value::Value;
 use crate::value::values_partial_cmp;
 
 pub const AGGREGATE_FUNCTIONS: [&str; 5] = ["count", "sum", "avg", "min", "max"];
+
+/// An aggregate call prepared by the expression compiler: the argument is
+/// precompiled and already has an expression id for the group cache.
+#[derive(Debug)]
+pub(crate) struct CompiledAggregate {
+    pub(crate) argument_id: Option<ExprId>,
+    pub(crate) argument: Option<Box<CompiledExpr>>,
+    pub(crate) distinct: bool,
+    pub(crate) star: bool,
+}
+
+/// Evaluate a precompiled aggregate against the current group.
+pub(crate) fn eval_compiled(
+    ctx: &EvalContext,
+    name: &str,
+    aggregate: &CompiledAggregate,
+) -> Result<Value, Error> {
+    if aggregate.star {
+        if name != "count" {
+            return Err("Aggregate expects one argument".into());
+        }
+        let mut count = 0i64;
+        for &row_index in ctx.group_rows {
+            if ctx.all_rows.get(row_index).is_some() {
+                count += 1;
+            }
+        }
+        return Ok(Value::Int(count));
+    }
+    let Some(argument) = aggregate.argument.as_deref() else {
+        return Err("Aggregate expects one argument".into());
+    };
+    let key = aggregate
+        .argument_id
+        .ok_or("Aggregate argument was not planned")?;
+    let values =
+        cached_argument_values_with(ctx, key, &mut |row| eval_compiled_expr(ctx, argument, row))?;
+    // MIN/MAX order mixed temporal/text values and NaN, so they keep the raw values.
+    if matches!(name, "min" | "max") {
+        return Ok(min_max(&values, name == "max"));
+    }
+    let summary = cached_summary_for(ctx, key, aggregate.distinct, &values)?;
+    aggregate_value(name, aggregate.distinct, &summary, &values)
+}
 
 pub(crate) fn eval(ctx: &EvalContext, name: &str, args: &FnArgs) -> Result<Value, Error> {
     // Every aggregate accepts either `*` (COUNT only) or exactly one argument.
@@ -33,20 +79,30 @@ fn cached_argument_values(
     expr: &Expr,
 ) -> Result<std::sync::Arc<[Value]>, Error> {
     let key = ctx.expr_id(expr);
+    let planned_expr = ctx.planned_expr(key);
+    cached_argument_values_with(ctx, key, &mut |row| eval_expr(ctx, planned_expr, row))
+}
+
+/// Evaluate an aggregate argument for every row in the current group, caching
+/// the values by expression id. The row evaluator is pluggable so the AST and
+/// precompiled paths share the same cache.
+fn cached_argument_values_with(
+    ctx: &EvalContext,
+    key: ExprId,
+    evaluate: &mut dyn FnMut(&[Value]) -> Result<Value, Error>,
+) -> Result<std::sync::Arc<[Value]>, Error> {
     let state = ctx
         .group_state
         .ok_or("Aggregate evaluation requires a group state")?;
     if let Some(values) = state.borrow().argument_values.get(&key) {
         return Ok(std::sync::Arc::clone(values));
     }
-
     let mut values = Vec::with_capacity(ctx.group_rows.len());
-    let planned_expr = ctx.planned_expr(key);
     for &row_index in ctx.group_rows {
         let Some(row) = ctx.all_rows.get(row_index) else {
             continue;
         };
-        values.push(eval_expr(ctx, planned_expr, row)?);
+        values.push(evaluate(row)?);
     }
     let values: std::sync::Arc<[Value]> = values.into();
     state
@@ -61,21 +117,29 @@ fn cached_summary(
     expr: &Expr,
     distinct: bool,
 ) -> Result<std::sync::Arc<AggregateSummary>, Error> {
-    let key = (ctx.expr_id(expr), distinct);
+    let key = ctx.expr_id(expr);
+    let values = cached_argument_values(ctx, expr)?;
+    cached_summary_for(ctx, key, distinct, &values)
+}
+
+fn cached_summary_for(
+    ctx: &EvalContext,
+    key: ExprId,
+    distinct: bool,
+    values: &[Value],
+) -> Result<std::sync::Arc<AggregateSummary>, Error> {
+    let cache_key = (key, distinct);
     let state = ctx
         .group_state
         .ok_or("Aggregate evaluation requires a group state")?;
-    if let Some(summary) = state.borrow().summaries.get(&key) {
+    if let Some(summary) = state.borrow().summaries.get(&cache_key) {
         return Ok(std::sync::Arc::clone(summary));
     }
-    let summary = std::sync::Arc::new(AggregateSummary::from_values(
-        cached_argument_values(ctx, expr)?.iter(),
-        distinct,
-    ));
+    let summary = std::sync::Arc::new(AggregateSummary::from_values(values.iter(), distinct));
     state
         .borrow_mut()
         .summaries
-        .insert(key, std::sync::Arc::clone(&summary));
+        .insert(cache_key, std::sync::Arc::clone(&summary));
     Ok(summary)
 }
 
@@ -84,12 +148,7 @@ fn eval_count(ctx: &EvalContext, args: &FnArgs) -> Result<Value, Error> {
     if let Some(expr) = expr {
         let distinct = matches!(args, FnArgs::Distinct(_));
         let summary = cached_summary(ctx, expr, distinct)?;
-        let count = if distinct {
-            summary.distinct_count
-        } else {
-            summary.count
-        };
-        return Ok(Value::Int(count));
+        return aggregate_value("count", distinct, &summary, &[]);
     }
     let mut count = 0i64;
     for &row_index in ctx.group_rows {
@@ -106,44 +165,7 @@ fn eval_sum(ctx: &EvalContext, args: &FnArgs) -> Result<Value, Error> {
     };
     let distinct = matches!(args, FnArgs::Distinct(_));
     let summary = cached_summary(ctx, expr, distinct)?;
-    if let Some(value) = &summary.non_numeric {
-        return Err(format!("Aggregate expects numeric values, got `{value}`").into());
-    }
-    let numeric_count = if distinct {
-        summary.distinct_numeric_count
-    } else {
-        summary.numeric_count
-    };
-    if numeric_count == 0 {
-        return Ok(Value::Null);
-    }
-    let is_float = if distinct {
-        summary.distinct_is_float
-    } else {
-        summary.is_float
-    };
-    if !is_float
-        && if distinct {
-            summary.distinct_sum_int_overflow
-        } else {
-            summary.sum_int_overflow
-        }
-    {
-        return Err("Integer overflow in SUM".into());
-    }
-    if is_float {
-        Ok(Value::Float(if distinct {
-            summary.distinct_sum_float
-        } else {
-            summary.sum_float
-        }))
-    } else {
-        Ok(Value::Int(if distinct {
-            summary.distinct_sum_int.unwrap_or(0)
-        } else {
-            summary.sum_int.unwrap_or(0)
-        }))
-    }
+    aggregate_value("sum", distinct, &summary, &[])
 }
 
 fn eval_avg(ctx: &EvalContext, args: &FnArgs) -> Result<Value, Error> {
@@ -152,23 +174,86 @@ fn eval_avg(ctx: &EvalContext, args: &FnArgs) -> Result<Value, Error> {
     };
     let distinct = matches!(args, FnArgs::Distinct(_));
     let summary = cached_summary(ctx, expr, distinct)?;
-    if let Some(value) = &summary.non_numeric {
-        return Err(format!("Aggregate expects numeric values, got `{value}`").into());
+    aggregate_value("avg", distinct, &summary, &[])
+}
+
+/// Turn a group summary into the aggregate's SQL result. Shared by the AST
+/// aggregate evaluator, the precompiled path and window aggregates so the
+/// COUNT/SUM/AVG semantics stay in one place.
+fn aggregate_value(
+    name: &str,
+    distinct: bool,
+    summary: &AggregateSummary,
+    values: &[Value],
+) -> Result<Value, Error> {
+    match name {
+        "count" => Ok(Value::Int(if distinct {
+            summary.distinct_count
+        } else {
+            summary.count
+        })),
+        "sum" => {
+            if let Some(value) = &summary.non_numeric {
+                return Err(format!("Aggregate expects numeric values, got `{value}`").into());
+            }
+            let numeric_count = if distinct {
+                summary.distinct_numeric_count
+            } else {
+                summary.numeric_count
+            };
+            if numeric_count == 0 {
+                return Ok(Value::Null);
+            }
+            let is_float = if distinct {
+                summary.distinct_is_float
+            } else {
+                summary.is_float
+            };
+            if !is_float
+                && if distinct {
+                    summary.distinct_sum_int_overflow
+                } else {
+                    summary.sum_int_overflow
+                }
+            {
+                return Err("Integer overflow in SUM".into());
+            }
+            if is_float {
+                Ok(Value::Float(if distinct {
+                    summary.distinct_sum_float
+                } else {
+                    summary.sum_float
+                }))
+            } else {
+                Ok(Value::Int(if distinct {
+                    summary.distinct_sum_int.unwrap_or(0)
+                } else {
+                    summary.sum_int.unwrap_or(0)
+                }))
+            }
+        }
+        "avg" => {
+            if let Some(value) = &summary.non_numeric {
+                return Err(format!("Aggregate expects numeric values, got `{value}`").into());
+            }
+            let numeric_count = if distinct {
+                summary.distinct_numeric_count
+            } else {
+                summary.numeric_count
+            };
+            if numeric_count == 0 {
+                return Ok(Value::Null);
+            }
+            let sum = if distinct {
+                summary.distinct_sum_float
+            } else {
+                summary.sum_float
+            };
+            Ok(Value::Float(sum / numeric_count as f64))
+        }
+        "min" | "max" => Ok(min_max(values, name == "max")),
+        _ => Err(format!("Unknown aggregate function `{name}`").into()),
     }
-    let numeric_count = if distinct {
-        summary.distinct_numeric_count
-    } else {
-        summary.numeric_count
-    };
-    if numeric_count == 0 {
-        return Ok(Value::Null);
-    }
-    let sum = if distinct {
-        summary.distinct_sum_float
-    } else {
-        summary.sum_float
-    };
-    Ok(Value::Float(sum / numeric_count as f64))
 }
 
 fn eval_min_max(ctx: &EvalContext, args: &FnArgs, is_max: bool) -> Result<Value, Error> {

@@ -15,6 +15,7 @@ use crate::value::Value;
 
 pub use aggregate::{AGGREGATE_FUNCTIONS, contains_aggregate};
 pub(crate) use aggregate::min_max;
+pub(crate) use aggregate::{CompiledAggregate, eval_compiled as eval_compiled_aggregate};
 
 pub(crate) use math::floor_ceil;
 pub(crate) use string::substring;
@@ -94,7 +95,7 @@ impl<'a> FnArgs<'a> {
 
 /// Lowercase function name without allocating when the parsed spelling is
 /// already lowercase (the common case after expression rewriting).
-fn normalized_name(name: &sqlparser::ast::ObjectName) -> std::borrow::Cow<'_, str> {
+pub(crate) fn normalized_name(name: &sqlparser::ast::ObjectName) -> std::borrow::Cow<'_, str> {
     match name.0.as_slice() {
         [part] => match part.as_ident() {
             Some(ident) if !ident.value.bytes().any(|byte| byte.is_ascii_uppercase()) => {
@@ -137,27 +138,38 @@ pub fn eval_function(
     }
 
     let values = eval_scalar_args(ctx, &args, current)?;
+    match eval_scalar_values(name, &values, &ctx.now)? {
+        Some(value) => Ok(value),
+        None => Err(format!("Unknown function `{name}`").into()),
+    }
+}
 
-    if let Some(value) = null::eval(name, &values)? {
-        return Ok(value);
+/// Dispatch a scalar function call on already-evaluated arguments. Shared by
+/// the AST evaluator and precompiled expressions.
+pub(crate) fn eval_scalar_values(
+    name: &str,
+    values: &[Value],
+    now: &chrono::DateTime<chrono::Local>,
+) -> Result<Option<Value>, Error> {
+    if let Some(value) = null::eval(name, values)? {
+        return Ok(Some(value));
     }
-    if let Some(value) = string::eval(name, &values)? {
-        return Ok(value);
+    if let Some(value) = string::eval(name, values)? {
+        return Ok(Some(value));
     }
-    if let Some(value) = math::eval(name, &values)? {
-        return Ok(value);
+    if let Some(value) = math::eval(name, values)? {
+        return Ok(Some(value));
     }
-    if let Some(value) = date::eval(name, &values, &ctx.now)? {
-        return Ok(value);
+    if let Some(value) = date::eval(name, values, now)? {
+        return Ok(Some(value));
     }
-    if let Some(value) = json::eval(name, &values)? {
-        return Ok(value);
+    if let Some(value) = json::eval(name, values)? {
+        return Ok(Some(value));
     }
-    if let Some(value) = url::eval(name, &values)? {
-        return Ok(value);
+    if let Some(value) = url::eval(name, values)? {
+        return Ok(Some(value));
     }
-
-    Err(format!("Unknown function `{name}`").into())
+    Ok(None)
 }
 
 /// Evaluate every argument expression to a value. Wildcards are rejected, so
